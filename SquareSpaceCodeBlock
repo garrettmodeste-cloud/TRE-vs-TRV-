@@ -1,0 +1,485 @@
+<script>
+(function () {
+  // 🔴 REPLACE THIS WITH YOUR APPS SCRIPT WEB APP URL (ends with /exec)
+  const WEB_APP_URL = 'https://script.google.com/macros/s/AKfycbxjKrWDLf3IOHrNyPZZbc0W0cIZwUG6QvKVXptTnQZOvRH06zeOav82X6T739rjQg2FYg/exec';
+
+  // ----- DOM references -----
+  const toggle   = document.getElementById('cfb-toggle');
+  const win      = document.getElementById('cfb-window');
+  const msgs     = document.getElementById('cfb-messages');
+  const txtWrap  = document.getElementById('cfb-text-wrap');
+  const txtInput = document.getElementById('cfb-text-input');
+  const txtNext  = document.getElementById('cfb-text-next');
+  const numWrap  = document.getElementById('cfb-number-wrap');
+  const numInput = document.getElementById('cfb-number-input');
+  const numNext  = document.getElementById('cfb-number-next');
+
+  const state = {
+    started: false,
+    answers: {},
+    pendingBuilding: null,
+    fuel: null,
+    fuelQueue: [],
+    fuelFinal: {
+      gasTherms: null,
+      oil2Gallons: null,
+      oil4Gallons: null,
+      steamKlbs: null
+    },
+    pricing: {
+      utility: null,   // 'ConEdison' | 'National Grid' | 'Other'
+      segment: null    // 'Affordable' | 'Market Rate'
+    }
+  };
+
+  // ----- basic helpers -----
+  function addMsg(text, who) {
+    const wrapper = document.createElement('div');
+    wrapper.className = 'cfb-msg ' + who;
+
+    const label = document.createElement('div');
+    label.className = 'cfb-msg-label';
+    label.textContent = (who.indexOf('user') !== -1) ? 'You' : 'Cozy vs TRV';
+
+    const body = document.createElement('div');
+    body.className = 'cfb-msg-body';
+    body.textContent = text;
+
+    wrapper.appendChild(label);
+    wrapper.appendChild(body);
+
+    msgs.appendChild(wrapper);
+    msgs.scrollTop = msgs.scrollHeight;
+  }
+
+  function clearInputs() {
+    txtWrap.style.display = 'none';
+    numWrap.style.display = 'none';
+  }
+
+  function addOptions(options) {
+    const wrap = document.createElement('div');
+    wrap.className = 'cfb-options';
+    options.forEach(opt => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'cfb-option-btn';
+      b.textContent = opt.label;
+      b.addEventListener('click', () => {
+        wrap.remove();
+        if (opt.onClick) opt.onClick();
+      });
+      wrap.appendChild(b);
+    });
+    msgs.appendChild(wrap);
+    msgs.scrollTop = msgs.scrollHeight;
+  }
+
+  function askText(prompt, placeholder, cb) {
+    clearInputs();
+    addMsg(prompt, 'bot');
+    txtWrap.style.display = 'flex';
+    txtInput.value = '';
+    txtInput.placeholder = placeholder || '';
+    txtInput.focus();
+    txtNext.onclick = function () {
+      const val = txtInput.value.trim();
+      if (!val) return;
+      txtWrap.style.display = 'none';
+      addMsg(val, 'user');
+      cb(val);
+    };
+  }
+
+  function askNumber(prompt, initial, cb) {
+    clearInputs();
+    addMsg(prompt, 'bot');
+    numWrap.style.display = 'flex';
+    numInput.value = (initial != null && initial !== '') ? initial : '';
+    numInput.focus();
+    numNext.onclick = function () {
+      const raw = numInput.value.trim();
+      if (!raw) return;
+      const num = Number(raw);
+      numWrap.style.display = 'none';
+      addMsg(raw, 'user');
+      cb(num);
+    };
+  }
+
+  // ----- core flow -----
+  function step0_locatedInNYC() {
+    addMsg("Let’s start quick. Is this building located in NYC?", 'bot');
+    addOptions([
+      {
+        label: "Yes, in NYC",
+        onClick: function () {
+          addMsg("Yes, in NYC", 'user');
+          step1_systemType();
+        }
+      },
+      {
+        label: "No",
+        onClick: function () {
+          addMsg("No", 'user');
+          addMsg("This version of the Cozy vs TRV tool is focused on NYC buildings, so the automated LL84 lookup won’t run, but we can still talk in a future version.", 'bot');
+        }
+      }
+    ]);
+  }
+
+  function step1_systemType() {
+    addMsg("Do you know if you have a one-pipe, two-pipe, or metro steam (piped in series) radiator system?", 'bot');
+    addOptions([
+      {
+        label: "Two-pipe or I’m not sure",
+        onClick: function () {
+          addMsg("Two-pipe or I’m not sure", 'user');
+          step2_address();
+        }
+      },
+      {
+        label: "Metrosteam (piped in series)",
+        onClick: function () {
+          addMsg("Metrosteam (piped in series)", 'user');
+          addMsg("Cozy is the only option here. In a piped-in-series (metrosteam) system, a single TRV can disrupt heat to all downstream radiators.", 'bot');
+        }
+      },
+      {
+        label: "One-pipe",
+        onClick: function () {
+          addMsg("One-pipe", 'user');
+          addMsg("For one-pipe steam, TRVs are generally not recommended. Cozy is typically a better path; we can share supporting DOE and Con Edison TRV studies on request.", 'bot');
+        }
+      }
+    ]);
+  }
+
+  function step2_address() {
+    askText("What is the building street address?", "765 Amsterdam Avenue", function (val) {
+      state.answers.address = val;
+      step3_zip();
+    });
+  }
+
+  function step3_zip() {
+    askText("And the ZIP code?", "10025", function (val) {
+      state.answers.zipcode = val;
+      step4_lookupBuilding();
+    });
+  }
+
+  function step4_lookupBuilding() {
+    addMsg("Let me see what we can find from LL84-style public data…", 'bot');
+
+    fetch(WEB_APP_URL, {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'lookupBuilding',
+        address: state.answers.address,
+        zipcode: state.answers.zipcode
+      })
+    })
+    .then(function (r) { return r.json(); })
+    .then(function (data) {
+      console.log('lookupBuilding response:', data);
+      if (!data.ok) {
+        addMsg("Error from sheet: " + data.error, 'bot');
+        return;
+      }
+
+      if (!data.found) {
+        addMsg("We’re having trouble finding public data for this property.", 'bot');
+        addOptions([
+          {
+            label: "Try another address",
+            onClick: function () {
+              addMsg("Try another address", 'user');
+              step2_address();
+            }
+          },
+          {
+            label: "Enter square feet / units manually",
+            onClick: function () {
+              addMsg("Enter fields manually", 'user');
+              step5_manualStart();
+            }
+          }
+        ]);
+        return;
+      }
+
+      const b = data.building || {};
+      state.pendingBuilding = b;
+      state.fuel = {
+        f24: b.f24,
+        f25: b.f25,
+        f26: b.f26,
+        f27: b.f27
+      };
+
+      const summary = [
+        "Here’s what we found:",
+        "Address:", b.addressLabel || state.answers.address + ".",
+        "Square feet:", b.sqft || '—' + ".",
+        "Apartments:", b.apartments || '—' + ".",
+        "Bedrooms:", b.bedrooms || '—' + ".",
+        "Estimated radiators:", b.radiators || '—' + "."
+      ].join(' ');
+      addMsg(summary, 'bot');
+      step5_confirmOrEdit();
+    })
+    .catch(function (err) {
+      console.error('lookupBuilding network/parse error:', err);
+      addMsg("Error looking up the building. You can try again or enter the fields manually.", 'bot');
+    });
+  }
+
+  function step5_manualStart() {
+    state.pendingBuilding = {
+      addressLabel: state.answers.address,
+      sqft: null,
+      apartments: null,
+      bedrooms: null,
+      radiators: null
+    };
+    step5_confirmOrEdit();
+  }
+
+  function step5_confirmOrEdit() {
+    const b = state.pendingBuilding || {};
+    addMsg("You can confirm or adjust the key figures for this building.", 'bot');
+
+    askNumber("Total heated square feet?", b.sqft, function (sqft) {
+      b.sqft = sqft;
+      askNumber("Number of apartments?", b.apartments, function (apts) {
+        b.apartments = apts;
+        askNumber("Number of bedrooms (approximate)?", b.bedrooms, function (beds) {
+          b.bedrooms = beds;
+          askNumber("How many radiators do you estimate?", b.radiators, function (rads) {
+            b.radiators = rads;
+            state.pendingBuilding = b;
+            step5_saveBuilding(b);
+          });
+        });
+      });
+    });
+  }
+
+  function step5_saveBuilding(b) {
+    fetch(WEB_APP_URL, {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'updateBuildingData',
+        building: {
+          addressLabel: b.addressLabel || state.answers.address,
+          sqft: b.sqft,
+          apartments: b.apartments,
+          bedrooms: b.bedrooms
+        }
+      })
+    })
+    .then(function (r) { return r.json(); })
+    .then(function (data) {
+      console.log('updateBuildingData response:', data);
+      if (!data.ok) {
+        addMsg("Problem saving building details: " + data.error, 'bot');
+      }
+      step6_fuelFlow();
+    })
+    .catch(function (err) {
+      console.error('updateBuildingData error:', err);
+      addMsg("We had trouble saving the details, but you can still continue.", 'bot');
+      step6_fuelFlow();
+    });
+  }
+
+  // ---- FUEL CONFIRMATION (GAS ONLY FOR NOW) ----
+
+  function step6_fuelFlow() {
+    const fuel = state.fuel || {};
+
+    state.fuelQueue = [];
+    state.fuelFinal = {
+      gasTherms: null,
+      oil2Gallons: null,
+      oil4Gallons: null,
+      steamKlbs: null
+    };
+
+    // For now, only confirm gas usage if F24 has data.
+    if (fuel.f24 != null && fuel.f24 !== '') {
+      state.fuelQueue.push({ type: 'gas', raw: Number(fuel.f24) });
+      askNextFuel();
+    } else {
+      // No gas history; skip fuel and pricing questions for now.
+      addMsg("We don’t have recent natural-gas usage in the dataset yet, but we’ll still use your building details to benchmark Cozy vs TRV.", 'bot');
+      // You can end here or later add a different flow for oil/steam-only buildings.
+    }
+  }
+
+  function askNextFuel() {
+    if (!state.fuelQueue.length) {
+      step7_afterGasConfirmed();
+      return;
+    }
+
+    const item = state.fuelQueue[0];
+
+    if (item.type === 'gas') {
+      const therms = Math.round(item.raw);
+      const msg = "Great, almost done! I see this address recently reported about " +
+        therms.toLocaleString() +
+        " therms of annual natural gas use. Does that sound about right?";
+      addMsg(msg, 'bot');
+      addOptions([
+        {
+          label: "Yes",
+          onClick: function () {
+            addMsg("Yes", 'user');
+            state.fuelFinal.gasTherms = therms;
+            state.fuelQueue.shift();
+            askNextFuel();
+          }
+        },
+        {
+          label: "No, update it",
+          onClick: function () {
+            addMsg("No, update it", 'user');
+            askNumber("Enter the correct annual gas use in therms:", therms, function (val) {
+              state.fuelFinal.gasTherms = val;
+              state.fuelQueue.shift();
+              askNextFuel();
+            });
+          }
+        }
+      ]);
+    }
+  }
+
+  // After gas confirmation → quietly finalize utility tab, then ask pricing questions
+  function step7_afterGasConfirmed() {
+    // Finalize utility data in the sheet without announcing it in the chat
+    fetch(WEB_APP_URL, {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'finalizeUtilityFromF24',
+        fuels: state.fuelFinal
+      })
+    })
+    .then(function (r) { return r.json(); })
+    .then(function (data) {
+      console.log('finalizeUtilityFromF24 response:', data);
+      if (!data.ok) {
+        addMsg("We ran into an issue saving the fuel data, but we can still finish the intake.", 'bot');
+      }
+      step8_pricingQuestions();
+    })
+    .catch(function (err) {
+      console.error('finalizeUtilityFromF24 error:', err);
+      addMsg("We ran into an issue saving the fuel data, but we can still finish the intake.", 'bot');
+      step8_pricingQuestions();
+    });
+  }
+
+  // ---- FINAL TWO QUESTIONS: utility + affordability ----
+
+  function step8_pricingQuestions() {
+    addMsg("Just two final questions! Does ConEdison or National Grid service this property? And, is this property Affordable or Market Rate?", 'bot');
+    step8a_utilityQuestion();
+  }
+
+  function step8a_utilityQuestion() {
+    addMsg("First, which utility services this property?", 'bot');
+    addOptions([
+      {
+        label: "ConEdison",
+        onClick: function () {
+          addMsg("ConEdison", 'user');
+          state.pricing.utility = 'ConEdison';
+          step8b_segmentQuestion();
+        }
+      },
+      {
+        label: "National Grid",
+        onClick: function () {
+          addMsg("National Grid", 'user');
+          state.pricing.utility = 'National Grid';
+          step8b_segmentQuestion();
+        }
+      },
+      {
+        label: "Other / not sure",
+        onClick: function () {
+          addMsg("Other / not sure", 'user');
+          state.pricing.utility = 'Other';
+          step8b_segmentQuestion();
+        }
+      }
+    ]);
+  }
+
+  function step8b_segmentQuestion() {
+    addMsg("And is this property Affordable or Market Rate?", 'bot');
+    addOptions([
+      {
+        label: "Affordable",
+        onClick: function () {
+          addMsg("Affordable", 'user');
+          state.pricing.segment = 'Affordable';
+          step9_updatePricing();
+        }
+      },
+      {
+        label: "Market Rate",
+        onClick: function () {
+          addMsg("Market Rate", 'user');
+          state.pricing.segment = 'Market Rate';
+          step9_updatePricing();
+        }
+      }
+    ]);
+  }
+
+  // Send answers to "3. Pricing Data" via Apps Script
+  function step9_updatePricing() {
+    fetch(WEB_APP_URL, {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'updatePricingFromChat',
+        utility: state.pricing.utility,
+        segment: state.pricing.segment
+      })
+    })
+    .then(function (r) { return r.json(); })
+    .then(function (data) {
+      console.log('updatePricingFromChat response:', data);
+      if (!data.ok) {
+        addMsg("We had trouble saving the utility and affordability info, but your main inputs are in.", 'bot');
+      }
+
+      // For now, stop here with a clean closing message.
+      // Later, we’ll plug in the TRV vs Cozy “money shot” summary.
+      addMsg("That’s it for this quick Cozy vs TRV intake. We’ll use these numbers to compare Cozy and TRV performance and incentives for your building.", 'bot');
+    })
+    .catch(function (err) {
+      console.error('updatePricingFromChat error:', err);
+      addMsg("We had trouble saving the utility and affordability info, but your main inputs are in.", 'bot');
+    });
+  }
+
+  // ----- toggle click → start flow -----
+  toggle.addEventListener('click', function () {
+    const nowOpen = !win.classList.contains('open');
+    if (nowOpen) {
+      win.classList.add('open');
+      if (!state.started) {
+        state.started = true;
+        step0_locatedInNYC();
+      }
+    } else {
+      win.classList.remove('open');
+    }
+  });
+})();
+</script>
